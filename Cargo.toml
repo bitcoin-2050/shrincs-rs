@@ -1,0 +1,114 @@
+[package]
+name = "bitcoin2050-shrincs"
+version = "1.0.0"
+description = "SHRINCS, the post-quantum signatures of BIP 363: keys, stateful and stateless signatures, verification."
+authors = ["Mounir R'Quiba"]
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+homepage = "https://bitcoin2050.org"
+repository = "https://github.com/bitcoin-2050/shrincs-rs"
+readme = "README.md"
+keywords = ["bitcoin", "post-quantum", "signature", "shrincs", "hash-based"]
+categories = ["cryptography", "cryptography::cryptocurrencies"]
+# The folders under `tests` are those that the unit tests read.
+include = [
+    "/src/**",
+    "/examples/**",
+    "/tests/constant_time/**",
+    "/tests/earlier_forms/**",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE",
+]
+
+[features]
+# The SHA-2 instructions of 64-bit ARM processors, up to four compressions interleaved, on a processor that
+# has them: it is asked at run time. The feature holds `unsafe` code (`src/sha256_arm_lanes.rs`, two calls):
+# off by default, so that the default build forbids it.
+arm-sha2 = []
+# The SHA instructions of x86-64 processors, up to two compressions interleaved, in the same way. Two
+# `unsafe` calls too (`src/sha256_x86_lanes.rs`), and off by default for the same reason.
+x86-sha-ni = []
+# Eight compressions at once on the AVX2 instructions, for the x86-64 processors that have those and not the SHA ones.
+# One `unsafe` call more (`src/avx2_lanes.rs`), so off by default like the others.
+x86-avx2 = ["x86-sha-ni"]
+# Makes keys and signs on as many threads as the processor runs at once. It needs the standard library.
+parallel = []
+
+[dependencies]
+# None: SHA-256, HMAC and every part of BIP 363 are written here. A test checks that this table stays
+# empty.
+
+[dev-dependencies]
+# This crate with the instructions of both processors, for the tests, benchmarks and examples.
+bitcoin2050-shrincs = { path = ".", features = ["arm-sha2", "x86-avx2"] }
+# An independent SHA-256, a reference of the tests.
+sha2 = "0.10"
+# Another SHRINCS crate, which follows an earlier text of the BIP: compared as a black box.
+shrincs = "=0.2.0"
+# Generated inputs.
+proptest = "1"
+# The random source of the operating system, for the keys of the examples.
+getrandom = "0.4"
+# Benchmarks.
+divan = "0.1"
+
+# The instructions of a 64-bit ARM processor for the other crate as well, so that the benchmarks compare like with
+# like. On x86-64 it takes them by itself.
+[target.'cfg(all(target_arch = "aarch64", unix))'.dev-dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
+
+# The example that keeps its state in a file counts the names of that file, which the standard library does not do there.
+[target.'cfg(windows)'.dev-dependencies]
+winapi-util = "0.1"
+
+[[bench]]
+name = "comparison"
+harness = false
+
+# A program of its own: it starts itself again as the child process of its crash tests.
+[[test]]
+name = "state_store"
+harness = false
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unused_must_use = "deny"
+unused_qualifications = "warn"
+unreachable_pub = "warn"
+# Set only through RUSTFLAGS: the control build of the wiping test (`src/secret.rs`), and the build that
+# never uses the instructions of the processor (`src/instruction_lanes.rs`).
+unexpected_cfgs = { level = "warn", check-cfg = [
+    "cfg(bitcoin2050_shrincs_control_without_wiping)",
+    "cfg(bitcoin2050_shrincs_portable)",
+] }
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# Errors are never swallowed, and external data never panics the process.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+let_underscore_must_use = "deny"
+indexing_slicing = "warn"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+min_ident_chars = "warn"
+too_many_lines = "warn"
+cognitive_complexity = "warn"
+nonminimal_bool = "warn"
+allow_attributes_without_reason = "warn"
+shadow_unrelated = "warn"
+
+[profile.bench]
+lto = "fat"
+codegen-units = 1
+
+# The fuzz targets build with nightly and sanitizers, and the wiping test holds `unsafe` code: each
+# is a workspace of its own, never published.
+[workspace]
+members = ["."]
+exclude = ["fuzz", "wiping-test"]

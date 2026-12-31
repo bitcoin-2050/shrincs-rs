@@ -1,0 +1,7 @@
+.git
+**/target
+fuzz/artifacts
+fuzz/corpus
+fuzz/coverage
+reproduce-results
+**/__pycache__

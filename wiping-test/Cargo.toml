@@ -1,0 +1,34 @@
+[package]
+name = "bitcoin2050-shrincs-wiping-test"
+version = "0.0.0"
+description = "What bitcoin2050-shrincs leaves of a secret on the stack: a test of its own, never published."
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+
+[features]
+# The crate opens threads of its own, and their stacks are searched too.
+parallel = ["bitcoin2050-shrincs/parallel"]
+
+[dev-dependencies]
+bitcoin2050-shrincs = { path = "..", features = ["arm-sha2", "x86-avx2"] }
+# `pthread_attr_setstack`: the test gives each call a stack of its own memory, painted beforehand.
+libc = "0.2"
+# An independent SHA-256 and its compression function, to compute the secrets the search looks for.
+sha2 = { version = "0.10", features = ["compress"] }
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(bitcoin2050_shrincs_control_without_wiping)"] }
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+min_ident_chars = "warn"
+allow_attributes_without_reason = "warn"
+
+# A workspace of its own: it holds `unsafe` code, which the crate forbids.
+[workspace]
+members = ["."]

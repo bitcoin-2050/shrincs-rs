@@ -1,0 +1,45 @@
+[package]
+name = "bitcoin2050-shrincs-fuzz"
+version = "0.0.0"
+description = "Fuzz targets of bitcoin2050-shrincs: `cargo +nightly fuzz run <target>`."
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+bitcoin2050-shrincs = { path = "..", features = ["arm-sha2", "x86-avx2"] }
+
+# A workspace of its own: fuzzing builds with nightly and sanitizers.
+[workspace]
+members = ["."]
+
+# `cargo fuzz run -O` builds this profile: overflow checks and debug assertions stay on, so that an
+# overflow reached by an input panics and is kept.
+[profile.release]
+debug-assertions = true
+overflow-checks = true
+
+[[bin]]
+name = "verify_engines"
+path = "fuzz_targets/verify_engines.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_keys"
+path = "fuzz_targets/decode_keys.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "state_record"
+path = "fuzz_targets/state_record.rs"
+test = false
+doc = false
+bench = false
