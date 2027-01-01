@@ -1,5 +1,7 @@
 # bitcoin2050-shrincs
 
+[![tests](https://github.com/bitcoin-2050/shrincs-rs/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/bitcoin-2050/shrincs-rs/actions/workflows/tests.yml) [![crates.io](https://img.shields.io/crates/v/bitcoin2050-shrincs)](https://crates.io/crates/bitcoin2050-shrincs) [![docs.rs](https://img.shields.io/docsrs/bitcoin2050-shrincs)](https://docs.rs/bitcoin2050-shrincs) [![license](https://img.shields.io/badge/license-MIT-blue)](https://github.com/bitcoin-2050/shrincs-rs/blob/main/LICENSE)
+
 ![bitcoin2050-shrincs signs a file with SHA-256 alone, in Rust: no known quantum algorithm breaks such a signature, and the first ones have 548 bytes.](https://bitcoin2050.org/pictures/shrincs-rs/cover.svg)
 
 Signatures made to resist quantum computers: their security rests on SHA-256 alone, and no known quantum algorithm breaks it. This is SHRINCS, the scheme of [BIP 363](https://github.com/SHRINCS/shrincs-bip/blob/dfc4508/SHRINCS.md), in Rust: it makes keys, signs and verifies. No dependency, no `unsafe` code in the default build, and no operating system needed.
