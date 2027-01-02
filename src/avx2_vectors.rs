@@ -5,6 +5,13 @@
 //! of FIPS 180-4 on them. A vector holds one word of eight hashes, the first hash in its lowest place.
 //!
 //! No `unsafe` here: nothing takes a pointer, and the functions are marked `#[target_feature]` as their callers are.
+//!
+//! The loops go by index: the tools of the machine-checked proofs do not read iterators.
+
+#![expect(
+    clippy::indexing_slicing,
+    reason = "every index is one of the 64 rounds, or a word of a value"
+)]
 
 use std::arch::x86_64::{
     __m256i, _mm256_add_epi32, _mm256_and_si256, _mm256_andnot_si256, _mm256_blendv_epi8,
@@ -31,6 +38,13 @@ pub(crate) const WORDS_PER_VALUE: usize = 4;
 const HALVES: usize = 2;
 const BYTES_PER_WORD: u32 = 4;
 
+/// The chunks of `items`, without the items left over when its length is no multiple of `SIZE`.
+#[inline]
+pub(crate) fn whole_chunks<Item, const SIZE: usize>(items: &[Item]) -> &[[Item; SIZE]] {
+    let (chunks, _) = items.as_chunks::<SIZE>();
+    chunks
+}
+
 #[target_feature(enable = "avx2")]
 #[inline]
 pub(crate) fn zero() -> Words {
@@ -47,15 +61,23 @@ pub(crate) fn repeated(word: u32) -> Words {
 #[target_feature(enable = "avx2")]
 #[inline]
 pub(crate) fn load_words(words: [u32; LANES]) -> Words {
-    let [first, second, third, fourth, fifth, sixth, seventh, eighth] = words.map(u32::cast_signed);
-    _mm256_setr_epi32(first, second, third, fourth, fifth, sixth, seventh, eighth)
+    let [first, second, third, fourth, fifth, sixth, seventh, eighth] = words;
+    _mm256_setr_epi32(
+        first.cast_signed(),
+        second.cast_signed(),
+        third.cast_signed(),
+        fourth.cast_signed(),
+        fifth.cast_signed(),
+        sixth.cast_signed(),
+        seventh.cast_signed(),
+        eighth.cast_signed(),
+    )
 }
 
 /// The constant of one round.
 #[target_feature(enable = "avx2")]
 #[inline]
 pub(crate) fn round_constant(round: usize) -> Words {
-    #[expect(clippy::indexing_slicing, reason = "one of the 64 rounds")]
     repeated(ROUND_CONSTANTS[round])
 }
 
@@ -203,8 +225,10 @@ pub(crate) fn halved(words: Words) -> Words {
 #[inline]
 pub(crate) fn selected(selector: Words, if_all: Values, if_none: Values) -> Values {
     let mut chosen = if_none;
-    for (place, other) in chosen.iter_mut().zip(if_all) {
-        *place = _mm256_blendv_epi8(*place, other, selector);
+    let mut place = 0;
+    while place < WORDS_PER_VALUE {
+        chosen[place] = _mm256_blendv_epi8(chosen[place], if_all[place], selector);
+        place += 1;
     }
     chosen
 }
@@ -216,10 +240,12 @@ pub(crate) fn first_with_digit_sum(values: Values, wanted_sum: u32) -> Option<us
     let low_digits = _mm256_set1_epi8(0x0f);
     // At most 30 in each byte of a word, so 120 for the four words.
     let mut byte_sums = zero();
-    for words in values {
-        let low = _mm256_and_si256(words, low_digits);
-        let high = _mm256_and_si256(_mm256_srli_epi32::<4>(words), low_digits);
+    let mut place = 0;
+    while place < WORDS_PER_VALUE {
+        let low = _mm256_and_si256(values[place], low_digits);
+        let high = _mm256_and_si256(_mm256_srli_epi32::<4>(values[place]), low_digits);
         byte_sums = sum(byte_sums, sum(low, high));
+        place += 1;
     }
     let pair_sums = _mm256_maddubs_epi16(byte_sums, _mm256_set1_epi8(1));
     let digit_sums = _mm256_madd_epi16(pair_sums, _mm256_set1_epi16(1));

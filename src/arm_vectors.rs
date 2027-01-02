@@ -32,6 +32,13 @@ const UNUSED_HALVES: i32 = 5;
 /// The byte `0x80` that ends a message (section 5.1.1), then a zero.
 pub(crate) const PADDING_START: u32 = 0x8000;
 
+/// The chunks of `items`, without the items left over when its length is no multiple of `SIZE`.
+#[inline]
+pub(crate) fn whole_chunks<Item, const SIZE: usize>(items: &[Item]) -> &[[Item; SIZE]] {
+    let (chunks, _) = items.as_chunks::<SIZE>();
+    chunks
+}
+
 #[target_feature(enable = "sha2")]
 #[inline]
 pub(crate) fn zero() -> Words {
@@ -77,7 +84,7 @@ pub(crate) fn store_value(words: Words) -> HashValue {
 #[target_feature(enable = "sha2")]
 #[inline]
 pub(crate) fn round_constants(group: usize) -> Words {
-    let (groups, _) = ROUND_CONSTANTS.as_chunks::<WORDS_PER_VECTOR>();
+    let groups = whole_chunks::<u32, WORDS_PER_VECTOR>(&ROUND_CONSTANTS);
     #[expect(clippy::indexing_slicing, reason = "one of the 16 groups of rounds")]
     load_words(groups[group])
 }

@@ -13,6 +13,9 @@
 //!   ([`rounds_4_to_7`]). The first two take two additions, since most of what goes into them is constant
 //!   ([`Group`]);
 //! - the last `SHA256H2` gives the half of the state that no 16-byte output shows.
+//!
+//! The loops go by index, and a list of references is read through a small function: the tools of the machine-checked
+//! proofs read neither iterators nor such a list inside a loop.
 
 #![expect(
     clippy::indexing_slicing,
@@ -20,13 +23,14 @@
 )]
 
 use std::arch::aarch64::{vsha256h2q_u32, vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32};
+use std::cmp::Ordering;
 
 use crate::address::Address;
 use crate::arm_vectors::{
     Halves, PADDING_START, WORDS_PER_VECTOR, Words, big_sigma_0, big_sigma_1, choose, halves_of,
     joined, last_three_halves, load_value, load_words, majority, padding_start, repeated,
-    round_constant, round_constants, straddling, sum, transposed, with_high_halves, words_apart,
-    zero,
+    round_constant, round_constants, straddling, sum, transposed, whole_chunks, with_high_halves,
+    words_apart, zero,
 };
 use crate::params::{ADDRESS_SIZE_BYTES, HASH_SIZE_BYTES, SHA256_BLOCK_SIZE_BYTES};
 use crate::sha256_portable::Sha256State;
@@ -77,7 +81,7 @@ impl Start {
     #[target_feature(enable = "sha2")]
     #[inline]
     pub(crate) fn load(state: &Sha256State) -> Start {
-        let (halves, _) = state.as_chunks::<WORDS_PER_VECTOR>();
+        let halves = whole_chunks::<u32, WORDS_PER_VECTOR>(state);
         Start {
             abcd: load_words(halves[0]),
             efgh: load_words(halves[1]),
@@ -107,11 +111,14 @@ impl Start {
         words_12: [u32; LANES],
     ) -> [Words; LANES] {
         let mut lanes = [before.lane; LANES];
-        for (lane, word_12) in lanes.iter_mut().zip(words_12) {
-            lane.words[3] = sum(lane.words[3], load_words([word_12, 0, 0, 0]));
+        let mut number = 0;
+        while number < LANES {
+            let lane = &mut lanes[number];
+            lane.words[3] = sum(lane.words[3], load_words([words_12[number], 0, 0, 0]));
             lane.extend_words::<0>();
             lane.extend_words::<1>();
             lane.extend_words::<2>();
+            number += 1;
         }
         extending_rounds::<LANES, 3>(&mut lanes, 3);
         self.finish_from_round_16(lanes)
@@ -144,8 +151,10 @@ impl Start {
             efgh: self.efgh,
             words: [zero(); WORDS_PER_VECTOR],
         }; COUNT];
-        for (lane, words) in lanes.iter_mut().zip(blocks) {
-            lane.words = words;
+        let mut lane = 0;
+        while lane < COUNT {
+            lanes[lane].words = blocks[lane];
+            lane += 1;
         }
         sixteen_extending_rounds(&mut lanes, 0);
         self.finish_from_round_16(lanes)
@@ -155,8 +164,10 @@ impl Start {
     #[target_feature(enable = "sha2")]
     #[inline]
     fn finish_from_round_4<const COUNT: usize>(self, mut lanes: [Lane; COUNT]) -> [Words; COUNT] {
-        for lane in &mut lanes {
-            lane.extend_words::<0>();
+        let mut lane = 0;
+        while lane < COUNT {
+            lanes[lane].extend_words::<0>();
+            lane += 1;
         }
         extending_rounds::<COUNT, 1>(&mut lanes, 1);
         self.finish_from_round_8(lanes)
@@ -181,9 +192,12 @@ impl Start {
         last_rounds::<COUNT, 2>(&mut lanes, 14);
         let constants = round_constants(15);
         let mut outputs = [zero(); COUNT];
-        for (output, lane) in outputs.iter_mut().zip(&lanes) {
-            let round_input = sum(lane.words[3], constants);
-            *output = sum(vsha256hq_u32(lane.abcd, lane.efgh, round_input), self.abcd);
+        let mut lane = 0;
+        while lane < COUNT {
+            let Lane { abcd, efgh, words } = lanes[lane];
+            let round_input = sum(words[3], constants);
+            outputs[lane] = sum(vsha256hq_u32(abcd, efgh, round_input), self.abcd);
+            lane += 1;
         }
         outputs
     }
@@ -196,7 +210,7 @@ impl Start {
         addresses: [&Address; COUNT],
         lists: [&[Words]; COUNT],
     ) -> [Words; COUNT] {
-        let value_count = lists[0].len();
+        let value_count = values_in_each(lists);
         let length = length_words(ADDRESS_SIZE_BYTES + HASH_SIZE_BYTES * value_count);
         let block_count = blocks_of_values(value_count);
         let mut lanes = [Lane {
@@ -204,19 +218,12 @@ impl Start {
             efgh: self.efgh,
             words: [zero(); WORDS_PER_VECTOR],
         }; COUNT];
-        let mut messages = [MessageOfValues::new(addresses[0], lists[0]); COUNT];
-        for (message, (address, list)) in messages.iter_mut().zip(addresses.into_iter().zip(lists))
-        {
-            *message = MessageOfValues::new(address, list);
-        }
-        for block in 0..block_count {
+        let mut messages = starts_of_messages(addresses);
+        let mut block = 0;
+        while block < block_count {
             let states_before = lanes;
-            for (lane, message) in lanes.iter_mut().zip(&mut messages) {
-                lane.words = message.next_block();
-                if block + 1 == block_count {
-                    lane.words[3] = sum(lane.words[3], length);
-                }
-            }
+            load_next_blocks(&mut lanes, &mut messages, addresses, lists);
+            end_messages(&mut lanes, length, block_count - block - 1);
             sixteen_extending_rounds(&mut lanes, 0);
             sixteen_extending_rounds(&mut lanes, 4);
             sixteen_extending_rounds(&mut lanes, 8);
@@ -224,16 +231,10 @@ impl Start {
             last_rounds::<COUNT, 1>(&mut lanes, 13);
             last_rounds::<COUNT, 2>(&mut lanes, 14);
             last_rounds::<COUNT, 3>(&mut lanes, 15);
-            for (lane, before) in lanes.iter_mut().zip(states_before) {
-                lane.abcd = sum(lane.abcd, before.abcd);
-                lane.efgh = sum(lane.efgh, before.efgh);
-            }
+            add_states(&mut lanes, states_before);
+            block += 1;
         }
-        let mut outputs = [zero(); COUNT];
-        for (output, lane) in outputs.iter_mut().zip(&lanes) {
-            *output = lane.abcd;
-        }
-        outputs
+        first_halves(lanes)
     }
 }
 
@@ -309,7 +310,8 @@ impl Head {
         let words_4_to_7 = transposed([group.word_4, word_5, word_6, word_7]);
         let [abcd, efgh] = rounds_4_to_7(self, group, words_5_to_7);
         let mut lanes = [Lane::after(self); LANES];
-        for lane in 0..LANES {
+        let mut lane = 0;
+        while lane < LANES {
             lanes[lane] = Lane {
                 abcd: abcd[lane],
                 efgh: efgh[lane],
@@ -322,6 +324,7 @@ impl Head {
             };
             lanes[lane].extend_words::<0>();
             lanes[lane].extend_words::<1>();
+            lane += 1;
         }
         self.start.finish_from_round_8(lanes)
     }
@@ -336,11 +339,13 @@ impl Head {
     ) -> [Words; COUNT] {
         let words_12_to_15 = length_words(ADDRESS_SIZE_BYTES + HASH_SIZE_BYTES);
         let mut lanes = [Lane::after(self); COUNT];
-        for lane in 0..COUNT {
+        let mut lane = 0;
+        while lane < COUNT {
             let value = halves_of(values[lane]);
             let words_4_to_7 = joined(ends[lane], value);
             let words_8_to_11 = joined(value, padding_start());
             lanes[lane].words = [self.words, words_4_to_7, words_8_to_11, words_12_to_15];
+            lane += 1;
         }
         self.start.finish_from_round_4(lanes)
     }
@@ -355,12 +360,14 @@ impl Head {
     ) -> [Words; COUNT] {
         let length = length_words(ADDRESS_SIZE_BYTES + 2 * HASH_SIZE_BYTES);
         let mut lanes = [Lane::after(self); COUNT];
-        for lane in 0..COUNT {
+        let mut lane = 0;
+        while lane < COUNT {
             let [left, right] = [halves_of(pairs[lane][0]), halves_of(pairs[lane][1])];
             let words_4_to_7 = joined(ends[lane], left);
             let words_8_to_11 = joined(left, right);
             let words_12_to_15 = sum(joined(right, padding_start()), length);
             lanes[lane].words = [self.words, words_4_to_7, words_8_to_11, words_12_to_15];
+            lane += 1;
         }
         self.start.finish_from_round_4(lanes)
     }
@@ -483,9 +490,11 @@ fn extending_rounds<const COUNT: usize, const PLACE: usize>(
     group_of_rounds: usize,
 ) {
     let constants = round_constants(group_of_rounds);
-    for lane in lanes {
-        lane.four_rounds::<PLACE>(constants);
-        lane.extend_words::<PLACE>();
+    let mut lane = 0;
+    while lane < COUNT {
+        lanes[lane].four_rounds::<PLACE>(constants);
+        lanes[lane].extend_words::<PLACE>();
+        lane += 1;
     }
 }
 
@@ -506,58 +515,146 @@ fn last_rounds<const COUNT: usize, const PLACE: usize>(
     group_of_rounds: usize,
 ) {
     let constants = round_constants(group_of_rounds);
-    for lane in lanes {
-        lane.four_rounds::<PLACE>(constants);
+    let mut lane = 0;
+    while lane < COUNT {
+        lanes[lane].four_rounds::<PLACE>(constants);
+        lane += 1;
     }
 }
 
-/// The message of `T` after the block of `pk_seed`, a block at a time: an address, values, the padding.
+/// The length of the lists, which is the same.
+#[inline]
+fn values_in_each<const COUNT: usize>(lists: [&[Words]; COUNT]) -> usize {
+    lists[0].len()
+}
+
+/// The next block of the message of each lane into its words.
+#[target_feature(enable = "sha2")]
+#[inline]
+fn load_next_blocks<const COUNT: usize>(
+    lanes: &mut [Lane; COUNT],
+    messages: &mut [MessageOfValues; COUNT],
+    addresses: [&Address; COUNT],
+    lists: [&[Words]; COUNT],
+) {
+    let mut lane = 0;
+    while lane < COUNT {
+        lanes[lane].words = next_block_of(&mut messages[lane], &addresses, &lists, lane);
+        lane += 1;
+    }
+}
+
+/// The next block of the message of `lane`.
+#[target_feature(enable = "sha2")]
+#[inline]
+fn next_block_of<const COUNT: usize>(
+    message: &mut MessageOfValues,
+    addresses: &[&Address; COUNT],
+    lists: &[&[Words]; COUNT],
+    lane: usize,
+) -> [Words; WORDS_PER_VECTOR] {
+    message.next_block(addresses[lane], lists[lane])
+}
+
+/// Adds the length of the messages, which ends their last block, when no block is left after this one.
+#[target_feature(enable = "sha2")]
+#[inline]
+fn end_messages<const COUNT: usize>(lanes: &mut [Lane; COUNT], length: Words, blocks_left: usize) {
+    if blocks_left > 0 {
+        return;
+    }
+    let mut lane = 0;
+    while lane < COUNT {
+        lanes[lane].words[3] = sum(lanes[lane].words[3], length);
+        lane += 1;
+    }
+}
+
+/// Section 6.2.2, step 4: the state from before the block, added to that after its rounds.
+#[target_feature(enable = "sha2")]
+#[inline]
+fn add_states<const COUNT: usize>(lanes: &mut [Lane; COUNT], states_before: [Lane; COUNT]) {
+    let mut lane = 0;
+    while lane < COUNT {
+        lanes[lane].abcd = sum(lanes[lane].abcd, states_before[lane].abcd);
+        lanes[lane].efgh = sum(lanes[lane].efgh, states_before[lane].efgh);
+        lane += 1;
+    }
+}
+
+/// The first 16 bytes of the state of each lane.
+#[target_feature(enable = "sha2")]
+#[inline]
+fn first_halves<const COUNT: usize>(lanes: [Lane; COUNT]) -> [Words; COUNT] {
+    let mut outputs = [zero(); COUNT];
+    let mut lane = 0;
+    while lane < COUNT {
+        outputs[lane] = lanes[lane].abcd;
+        lane += 1;
+    }
+    outputs
+}
+
+/// How far the message of `T` after the block of `pk_seed` is given, a block at a time: an address, values, the
+/// padding.
 #[derive(Clone, Copy)]
-struct MessageOfValues<'message> {
-    address: &'message Address,
-    values: &'message [Words],
+struct MessageOfValues {
     /// The piece that the last words given end in.
     last_piece: Halves,
     /// Vectors of words already given.
     given: usize,
 }
 
-impl MessageOfValues<'_> {
-    #[target_feature(enable = "sha2")]
-    #[inline]
-    fn new<'message>(
-        address: &'message Address,
-        values: &'message [Words],
-    ) -> MessageOfValues<'message> {
-        MessageOfValues {
-            address,
-            values,
-            last_piece: end_of_address(address),
-            given: 0,
-        }
+/// Nothing given yet of the message of each address.
+#[target_feature(enable = "sha2")]
+#[inline]
+fn starts_of_messages<const COUNT: usize>(
+    addresses: [&Address; COUNT],
+) -> [MessageOfValues; COUNT] {
+    let mut messages = [MessageOfValues {
+        last_piece: padding_start(),
+        given: 0,
+    }; COUNT];
+    let mut lane = 0;
+    while lane < COUNT {
+        messages[lane].last_piece = end_of_address_of(&addresses, lane);
+        lane += 1;
     }
+    messages
+}
 
+/// How the address of `lane` ends.
+#[target_feature(enable = "sha2")]
+#[inline]
+fn end_of_address_of<const COUNT: usize>(addresses: &[&Address; COUNT], lane: usize) -> Halves {
+    end_of_address(addresses[lane])
+}
+
+impl MessageOfValues {
     #[target_feature(enable = "sha2")]
     #[inline]
-    fn next_block(&mut self) -> [Words; WORDS_PER_VECTOR] {
+    fn next_block(&mut self, address: &Address, values: &[Words]) -> [Words; WORDS_PER_VECTOR] {
         let mut words = [zero(); WORDS_PER_VECTOR];
-        for place in &mut words {
-            *place = self.next_words();
+        let mut place = 0;
+        while place < WORDS_PER_VECTOR {
+            words[place] = self.next_words(address, values);
+            place += 1;
         }
         words
     }
 
     #[target_feature(enable = "sha2")]
     #[inline]
-    fn next_words(&mut self) -> Words {
+    fn next_words(&mut self, address: &Address, values: &[Words]) -> Words {
         self.given += 1;
         if self.given == 1 {
-            return first_words(self.address);
+            return first_words(address);
         }
-        let piece = match self.values.get(self.given - 2) {
-            Some(value) => halves_of(*value),
-            None if self.given - 2 == self.values.len() => padding_start(),
-            None => halves_of(zero()),
+        let place = self.given - 2;
+        let piece = match place.cmp(&values.len()) {
+            Ordering::Less => halves_of(values[place]),
+            Ordering::Equal => padding_start(),
+            Ordering::Greater => halves_of(zero()),
         };
         let words = joined(self.last_piece, piece);
         self.last_piece = piece;
@@ -567,15 +664,14 @@ impl MessageOfValues<'_> {
 
 #[target_feature(enable = "sha2")]
 #[inline]
-fn first_words(address: &Address) -> Words {
-    let (first_bytes, _) = address.as_bytes().as_chunks::<HASH_SIZE_BYTES>();
-    load_value(&first_bytes[0])
+fn first_words(hash_address: &Address) -> Words {
+    load_value(&whole_chunks::<u8, HASH_SIZE_BYTES>(hash_address.as_bytes())[0])
 }
 
 #[target_feature(enable = "sha2")]
 #[inline]
-fn end_of_address(address: &Address) -> Halves {
-    let bytes = address.as_bytes();
+fn end_of_address(hash_address: &Address) -> Halves {
+    let bytes = hash_address.as_bytes();
     last_three_halves(
         u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
         u32::from_be_bytes([bytes[20], bytes[21], 0, 0]),

@@ -2,6 +2,10 @@
 
 Versions follow [semantic versioning](https://semver.org). A new version of BIP 363 that changes a key or a signature is a new major version here.
 
+## 1.0.1
+
+The same functions, keys and signatures. The loops of the three engines on the instructions of a processor (`arm-sha2`, `x86-sha-ni`, `x86-avx2`) are written again, in a form that the tools of our machine-checked proofs can read, and so are those of the portable code for several hashes at once.
+
 ## 1.0.0
 
 First version. The post-quantum signatures of BIP 363, version 0.2.0 (SHRINCS/shrincs-bip@dfc4508), whole: keys, both kinds of signatures, and their verification.

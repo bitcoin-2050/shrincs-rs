@@ -11,6 +11,8 @@
 //! - after the value come the padding and the length, the same for every hash: the compiler folds what the schedule
 //!   makes of them;
 //! - the last round gives only the half of the state that a 16-byte output shows.
+//!
+//! The loops go by index: the tools of the machine-checked proofs do not read iterators.
 
 #![expect(
     clippy::indexing_slicing,
@@ -38,6 +40,8 @@ const COUNTER_WORD: usize = 12;
 /// The byte `0x80` that ends a message (section 5.1.1), then a zero, in the high half of a word.
 pub(crate) const PADDING_START: u32 = 0x8000_0000;
 const BITS_PER_BYTE: usize = 8;
+/// Section 6.2.2, step 3.
+const ROUND_COUNT: usize = 64;
 
 /// The state after the block of `pk_seed`, from which every hash starts.
 #[derive(Clone, Copy)]
@@ -112,9 +116,11 @@ fn next_word(sixteen_and_fifteen_back: Words, seven_back: Words, two_back: Words
 #[target_feature(enable = "avx2")]
 #[inline]
 fn finish_from_round_32(start: &Start, mut state: State, mut words: BlockWords) -> Values {
-    for first in [32, 48] {
+    let mut first = 2 * BLOCK_WORDS;
+    while first < ROUND_COUNT {
         extend_words!(words, [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15]);
         run_rounds!(state, words, first, [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15]);
+        first += BLOCK_WORDS;
     }
     first_half(add_states(state, start.state))
 }
@@ -129,8 +135,10 @@ fn first_half([first, second, third, fourth, ..]: State) -> Values {
 #[target_feature(enable = "avx2")]
 #[inline]
 fn add_states(mut state: State, before: State) -> State {
-    for (word, word_before) in state.iter_mut().zip(before) {
-        *word = sum(*word, word_before);
+    let mut word = 0;
+    while word < STATE_WORDS {
+        state[word] = sum(state[word], before[word]);
+        word += 1;
     }
     state
 }
@@ -140,26 +148,36 @@ impl Start {
     #[inline]
     pub(crate) fn load(state: &Sha256State) -> Start {
         let mut words = [zero(); STATE_WORDS];
-        for (place, word) in words.iter_mut().zip(state) {
-            *place = repeated(*word);
+        let mut word = 0;
+        while word < STATE_WORDS {
+            words[word] = repeated(state[word]);
+            word += 1;
         }
         Start { state: words }
     }
 
-    /// Eight messages of as many blocks: the outputs of `T`, or of any block given whole.
+    /// The same after one more block of each of the eight messages.
     #[target_feature(enable = "avx2")]
-    pub(crate) fn hash_blocks(&self, blocks: impl Iterator<Item = BlockWords>) -> Values {
+    #[inline]
+    pub(crate) fn after_blocks(self, mut words: BlockWords) -> Start {
         let mut state = self.state;
-        for mut words in blocks {
-            let before = state;
-            run_rounds!(state, words, 0, [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15]);
-            for first in [16, 32, 48] {
-                extend_words!(words, [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15]);
-                run_rounds!(state, words, first, [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15]);
-            }
-            state = add_states(state, before);
+        run_rounds!(state, words, 0, [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15]);
+        let mut first = BLOCK_WORDS;
+        while first < ROUND_COUNT {
+            extend_words!(words, [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15]);
+            run_rounds!(state, words, first, [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15]);
+            first += BLOCK_WORDS;
         }
-        first_half(state)
+        Start {
+            state: add_states(state, self.state),
+        }
+    }
+
+    /// The hashes of eight messages that end here.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(crate) fn hashes(self) -> Values {
+        first_half(self.state)
     }
 
     /// The rounds that come before the counter of `H_grind`, for a block whose counter is zero.
@@ -244,9 +262,12 @@ fn tail_words<const VALUES: usize>(
     let mut tail = [zero(); TAIL_WORDS];
     // The end of the address, as the low half of a word that straddles two.
     let mut before = high_halves(index_words);
-    for (place, word) in tail.iter_mut().zip(values.as_flattened()) {
-        *place = straddling(before, *word);
-        before = *word;
+    let mut place = 0;
+    while place < VALUES * WORDS_PER_VALUE {
+        let word = values[place / WORDS_PER_VALUE][place % WORDS_PER_VALUE];
+        tail[place] = straddling(before, word);
+        before = word;
+        place += 1;
     }
     tail[VALUES * WORDS_PER_VALUE] = straddling(before, repeated(PADDING_START));
     tail[TAIL_WORDS - 1] = repeated(length_in_bits(VALUES));

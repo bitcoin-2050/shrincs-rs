@@ -156,6 +156,8 @@ mod tests {
     use crate::wots_keys::{WotsKey, wots_public_keys, wots_sign_chains};
 
     const SECRET_SEED: HashValue = [0x5c; 16];
+    /// Where the counter of `H_grind` stands in its block: the low half of the word 12.
+    const COUNTER_PLACE: usize = 50;
 
     /// What `compute` gives on an engine, and the compressions that it takes.
     fn result_on<Output>(
@@ -377,6 +379,134 @@ mod tests {
             wanted_leaf: 6,
         };
         check_both(&[8; 16], |hashes| root_and_path(hashes, tree));
+    }
+
+    /// The digit sum of a hash goes up to 480: no counter gives 481, and the search ends after the last of them.
+    #[test]
+    fn breaking_a_digit_sum_that_no_counter_gives_finds_none() {
+        let mut hashes = TweakableHash::new(HashEngine::new(Sha256Engine::fastest()), &[1; 16]);
+        let before = hashes.compressions();
+        let mut found = None;
+        if hashes.whole_grind(&[0; 64], 481, &mut found) {
+            assert_eq!(found, None);
+            assert_eq!(hashes.compressions() - before, 1 << 16);
+        }
+    }
+
+    /// The counter found is the first whose hash has the sum, whichever of the hashes side by side it is, and the
+    /// counters before it are all tried.
+    #[test]
+    fn derived_the_counter_found_is_the_first_of_all() {
+        let digit_sum = |hash: &HashValue| -> u32 {
+            hash.iter()
+                .map(|byte| u32::from(byte >> 4) + u32::from(byte & 15))
+                .sum()
+        };
+        for first_byte in 0..32 {
+            let mut block = [0; 64];
+            block[0] = first_byte;
+            let mut found = None;
+            let mut hashes = TweakableHash::new(HashEngine::new(Sha256Engine::fastest()), &[1; 16]);
+            let before = hashes.compressions();
+            if !hashes.whole_grind(&block, 240, &mut found) {
+                return;
+            }
+            let compressions = hashes.compressions() - before;
+            let (counter, hash) = found.unwrap();
+            let mut portable =
+                TweakableHash::new(HashEngine::new(Sha256Engine::portable()), &[1; 16]);
+            for tried in 0..=counter {
+                let mut output = [[0; 16]];
+                block[COUNTER_PLACE..COUNTER_PLACE + 2].copy_from_slice(&tried.to_be_bytes());
+                portable.hash_blocks(&[block], &mut output);
+                assert_eq!(digit_sum(&output[0]) == 240, tried == counter);
+                assert!(tried != counter || output[0] == hash);
+            }
+            assert!(compressions > u64::from(counter) && compressions <= u64::from(counter) + 8);
+        }
+    }
+
+    /// Walks that all have one length, from none to the longest: from the secrets to the indexes, then to the ends.
+    #[test]
+    fn inverse_walks_of_every_length_lead_to_the_public_key() {
+        let tree = AddressPrefix {
+            height: 2,
+            index: 7,
+        };
+        let key = hypertree_key(tree, 3);
+        let (public_key, _) = result_on(Sha256Engine::portable(), &[6; 16], |hashes| {
+            let mut public_keys = [[0; 16]];
+            wots_public_keys(hashes, &SECRET_SEED, &[key], &mut public_keys);
+            public_keys[0]
+        });
+        for index in 0..16 {
+            let mut hashes = TweakableHash::new(HashEngine::new(Sha256Engine::fastest()), &[6; 16]);
+            let indexes = [index; 35];
+            let mut values = [[0; 16]; 35];
+            if !hashes.whole_signature_values(&SECRET_SEED, key, &indexes, &mut values) {
+                return;
+            }
+            let addresses = [&key.hash_address(), &key.public_key_address()];
+            let from_signature = hashes.whole_key_from_signature(addresses, &indexes, &values);
+            assert_eq!(from_signature, Some(public_key), "chains from {index}");
+        }
+    }
+
+    /// Values that are already the ends of their chains take no step: the public key is their hash, for any number
+    /// of them, those left over by the groups of blocks too.
+    #[test]
+    fn neutral_values_at_the_end_of_their_chains_do_not_walk() {
+        let tree = AddressPrefix {
+            height: 2,
+            index: 7,
+        };
+        let key = hypertree_key(tree, 3);
+        let addresses = [&key.hash_address(), &key.public_key_address()];
+        let ends: Vec<HashValue> = (0..35).map(|number| [number; 16]).collect();
+        for chain_count in 1..=35 {
+            let values = &ends[..chain_count];
+            let (expected, expected_count) =
+                result_on(Sha256Engine::portable(), &[6; 16], |hashes| {
+                    hashes.compress_values(addresses[1], values.as_flattened())
+                });
+            let (whole, count) = result_on(Sha256Engine::fastest(), &[6; 16], |hashes| {
+                hashes.whole_key_from_signature(addresses, &[15; 35][..chain_count], values)
+            });
+            if let Some(public_key) = whole {
+                assert_eq!((public_key, count), (expected, expected_count));
+            }
+        }
+    }
+
+    /// One block of each size of batch, the published hash of `abc`: what the hashes side by side give is SHA-256.
+    #[test]
+    fn passing_the_digest_of_abc_comes_from_every_lane() {
+        let initial_state = [
+            0x6a09_e667,
+            0xbb67_ae85,
+            0x3c6e_f372,
+            0xa54f_f53a,
+            0x510e_527f,
+            0x9b05_688c,
+            0x1f83_d9ab,
+            0x5be0_cd19,
+        ];
+        let mut block = [0; 64];
+        block[..4].copy_from_slice(b"abc\x80");
+        block[63] = 24;
+        let digest_start = [
+            0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+            0x22, 0x23,
+        ];
+        for count in 1..=17 {
+            let mut outputs = vec![[0; 16]; count];
+            HashEngine::new(Sha256Engine::fastest()).hash_from_state(
+                &initial_state,
+                &vec![block; count],
+                &mut outputs,
+            );
+            assert_eq!(outputs, vec![digest_start; count]);
+        }
     }
 
     /// The addresses of a whole climb are those of the generic one: a node that is not a leaf changes the root.

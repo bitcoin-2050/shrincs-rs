@@ -22,10 +22,16 @@
 //! verifications.
 //!
 //! Little-endian only: a vector is built from two 64-bit halves whose low 32 bits are lane 0.
+//!
+//! The loops go by index: the tools of the machine-checked proofs do not read iterators.
 
 #![expect(
     unsafe_code,
     reason = "two calls into the instructions, once the processor has said that it has them"
+)]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "every loop stops at the length of what it reads and writes"
 )]
 
 use std::arch::aarch64::{
@@ -35,16 +41,15 @@ use std::arch::aarch64::{
 use std::arch::is_aarch64_feature_detected;
 
 use crate::arm_tweakable;
+use crate::arm_vectors::whole_chunks;
 use crate::engine::{Block, MAX_LANES, Sha256EngineName};
 use crate::params::SHA256_BLOCK_SIZE_BYTES;
-use crate::sha256_portable::{ROUND_CONSTANTS, Sha256State};
+use crate::sha256_portable::{ROUND_CONSTANTS, Sha256State, WORD_SIZE_BYTES, block_words};
 use crate::whole_work::Work;
 
 // Every aarch64 target of `std` enables NEON.
 const _: () = assert!(cfg!(target_feature = "neon"));
 
-/// Bytes of one 32-bit word.
-const WORD_SIZE_BYTES: usize = 4;
 /// Words of one NEON vector: one group of instructions runs four rounds.
 const WORDS_PER_VECTOR: usize = 4;
 /// Bytes of one NEON vector.
@@ -117,18 +122,48 @@ fn compress_lanes_with_instructions<const LANES: usize>(
     states: &mut [Sha256State; LANES],
     block_groups: &[[Block; LANES]],
 ) {
-    let mut lanes = [LaneVectors::empty(); LANES];
-    for (lane, state) in lanes.iter_mut().zip(states.iter()) {
-        (lane.abcd, lane.efgh) = load_state(state);
-    }
-    for block_group in block_groups {
-        for (lane, block) in lanes.iter_mut().zip(block_group) {
-            lane.schedule = load_block(block);
-        }
+    let mut lanes = load_states(states);
+    let mut group = 0;
+    while group < block_groups.len() {
+        load_blocks(&mut lanes, &block_groups[group]);
         compress_loaded_blocks(&mut lanes);
+        group += 1;
     }
-    for (state, lane) in states.iter_mut().zip(lanes) {
-        *state = store_state(lane.abcd, lane.efgh);
+    store_states(&lanes, states);
+}
+
+/// One lane for each state, its schedule still empty.
+#[target_feature(enable = "sha2")]
+fn load_states<const LANES: usize>(states: &[Sha256State; LANES]) -> [LaneVectors; LANES] {
+    let mut lanes = [LaneVectors::empty(); LANES];
+    let mut lane = 0;
+    while lane < LANES {
+        (lanes[lane].abcd, lanes[lane].efgh) = load_state(&states[lane]);
+        lane += 1;
+    }
+    lanes
+}
+
+/// The next block of each lane into its schedule.
+#[target_feature(enable = "sha2")]
+fn load_blocks<const LANES: usize>(lanes: &mut [LaneVectors; LANES], blocks: &[Block; LANES]) {
+    let mut lane = 0;
+    while lane < LANES {
+        lanes[lane].schedule = load_block(&blocks[lane]);
+        lane += 1;
+    }
+}
+
+/// The state of each lane.
+#[target_feature(enable = "sha2")]
+fn store_states<const LANES: usize>(
+    lanes: &[LaneVectors; LANES],
+    states: &mut [Sha256State; LANES],
+) {
+    let mut lane = 0;
+    while lane < LANES {
+        states[lane] = store_state(lanes[lane].abcd, lanes[lane].efgh);
+        lane += 1;
     }
 }
 
@@ -136,23 +171,31 @@ fn compress_lanes_with_instructions<const LANES: usize>(
 #[target_feature(enable = "sha2")]
 fn compress_loaded_blocks<const LANES: usize>(lanes: &mut [LaneVectors; LANES]) {
     let lanes_before_block = *lanes;
-    let (constant_groups, _) = ROUND_CONSTANTS.as_chunks::<WORDS_PER_VECTOR>();
-    let (extending_groups, final_groups) = constant_groups.split_at(SCHEDULE_EXTENSION_GROUPS);
-    for group_constants in extending_groups {
-        let constants = load_words(*group_constants);
-        for lane in lanes.iter_mut() {
-            four_rounds_extending_schedule(lane, constants);
+    let constant_groups = whole_chunks::<u32, WORDS_PER_VECTOR>(&ROUND_CONSTANTS);
+    let mut group = 0;
+    while group < SCHEDULE_EXTENSION_GROUPS {
+        let constants = load_words(constant_groups[group]);
+        let mut lane = 0;
+        while lane < LANES {
+            four_rounds_extending_schedule(&mut lanes[lane], constants);
+            lane += 1;
         }
+        group += 1;
     }
-    for group_constants in final_groups {
-        let constants = load_words(*group_constants);
-        for lane in lanes.iter_mut() {
-            four_rounds(lane, constants);
+    while group < constant_groups.len() {
+        let constants = load_words(constant_groups[group]);
+        let mut lane = 0;
+        while lane < LANES {
+            four_rounds(&mut lanes[lane], constants);
+            lane += 1;
         }
+        group += 1;
     }
-    for (lane, lane_before) in lanes.iter_mut().zip(lanes_before_block) {
-        lane.abcd = vaddq_u32(lane.abcd, lane_before.abcd);
-        lane.efgh = vaddq_u32(lane.efgh, lane_before.efgh);
+    let mut lane = 0;
+    while lane < LANES {
+        lanes[lane].abcd = vaddq_u32(lanes[lane].abcd, lanes_before_block[lane].abcd);
+        lanes[lane].efgh = vaddq_u32(lanes[lane].efgh, lanes_before_block[lane].efgh);
+        lane += 1;
     }
 }
 
@@ -194,15 +237,13 @@ fn four_rounds(lane: &mut LaneVectors, constants: uint32x4_t) {
 /// The 16 message words of a block, read big-endian, as four vectors.
 #[target_feature(enable = "sha2")]
 fn load_block(block: &Block) -> [uint32x4_t; VECTORS_PER_BLOCK] {
-    let (quarters, _) = block.as_chunks::<VECTOR_SIZE_BYTES>();
+    let words = block_words(block);
+    let word_groups = whole_chunks::<u32, WORDS_PER_VECTOR>(&words);
     let mut vectors = [vdupq_n_u32(0); VECTORS_PER_BLOCK];
-    for (vector, quarter) in vectors.iter_mut().zip(quarters) {
-        let (word_bytes, _) = quarter.as_chunks::<WORD_SIZE_BYTES>();
-        let mut words = [0; WORDS_PER_VECTOR];
-        for (word, bytes) in words.iter_mut().zip(word_bytes) {
-            *word = u32::from_be_bytes(*bytes);
-        }
-        *vector = load_words(words);
+    let mut group = 0;
+    while group < VECTORS_PER_BLOCK {
+        vectors[group] = load_words(word_groups[group]);
+        group += 1;
     }
     vectors
 }
@@ -231,22 +272,28 @@ fn store_words(vector: uint32x4_t) -> [u32; WORDS_PER_VECTOR] {
 /// The state as the two vectors the instructions use: `a b c d` and `e f g h`.
 #[target_feature(enable = "sha2")]
 fn load_state(state: &Sha256State) -> (uint32x4_t, uint32x4_t) {
-    let (halves, _) = state.as_chunks::<WORDS_PER_VECTOR>();
-    let mut vectors = [vdupq_n_u32(0); 2];
-    for (vector, half) in vectors.iter_mut().zip(halves) {
-        *vector = load_words(*half);
-    }
-    let [abcd, efgh] = vectors;
-    (abcd, efgh)
+    let [
+        word_a,
+        word_b,
+        word_c,
+        word_d,
+        word_e,
+        word_f,
+        word_g,
+        word_h,
+    ] = *state;
+    (
+        load_words([word_a, word_b, word_c, word_d]),
+        load_words([word_e, word_f, word_g, word_h]),
+    )
 }
 
 /// The two vectors back into the state, `a` to `h`.
 #[target_feature(enable = "sha2")]
 fn store_state(abcd: uint32x4_t, efgh: uint32x4_t) -> Sha256State {
-    let mut state = [0; 8];
-    let (halves, _) = state.as_chunks_mut::<WORDS_PER_VECTOR>();
-    for (half, vector) in halves.iter_mut().zip([abcd, efgh]) {
-        *half = store_words(vector);
-    }
-    state
+    let [word_a, word_b, word_c, word_d] = store_words(abcd);
+    let [word_e, word_f, word_g, word_h] = store_words(efgh);
+    [
+        word_a, word_b, word_c, word_d, word_e, word_f, word_g, word_h,
+    ]
 }

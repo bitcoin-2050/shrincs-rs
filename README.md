@@ -64,7 +64,7 @@ The last argument of `sign_stateless` is `None`, and the same message always get
 
 **If you sign often**, tickets, parcels or messages, make a key of 65,536 signatures: `TreeShape::Balanced` and 16. Each signature has 789 bytes, few enough for a QR code. With `arm-sha2`, it takes 12 µs with a [`Signer`](#sign-often), which keeps 2.1 MB of memory, and 4.5 µs to verify; the key takes half a second to make, once.
 
-**BIP 363 is a draft (version 0.2.0, `SHRINCS/shrincs-bip@dfc4508`).** What you sign with version 1.0.0, version 1.0.0 verifies. A later version, made for a later draft, may refuse it: write the version beside your signatures.
+**BIP 363 is a draft (version 0.2.0, `SHRINCS/shrincs-bip@dfc4508`).** What you sign with a version 1.0, every version 1.0 verifies. A later version, made for a later draft, may refuse it: write the version beside your signatures.
 
 **Its level.** The BIP aims at the first of the five security levels of NIST: 128 bits against an ordinary computer, 64 against a quantum one. NIST defines this level by the work that it takes to find an AES-128 key. A signature made without a state follows SLH-DSA (FIPS 205), a standard of NIST, with other parameters that are not in the standard. The signatures with a state are the BIP's own.
 
@@ -371,15 +371,15 @@ On two cores of a 64-bit ARM processor, it takes about twenty-five minutes, and 
 
 ```text
 check                                                                        result    count                      time
-tests, on the instructions of 64-bit ARM                                     passed    217 tests                  34 s
-tests, the portable engine alone                                             passed    217 tests            1 min 34 s
-tests, on several threads                                                    passed    217 tests                  35 s
+tests, on the instructions of 64-bit ARM                                     passed    222 tests                  34 s
+tests, the portable engine alone                                             passed    222 tests            1 min 34 s
+tests, on several threads                                                    passed    222 tests                  35 s
 each set of features, without a warning                                      passed    6 builds                   11 s
 the examples                                                                 passed    3 leaves                    0 s
 the stack that each work takes, less than what is erased                     passed    5 tests              1 min 41 s
-the engine of x86-64, run by QEMU                                            passed    222 tests            2 min 57 s
-the same build on an x86-64 processor without the instructions, run by QEMU  passed    222 tests           10 min 08 s
-the engine of x86-64 without SHA instructions, run by QEMU                   passed    222 tests            4 min 56 s
+the engine of x86-64, run by QEMU                                            passed    232 tests            2 min 57 s
+the same build on an x86-64 processor without the instructions, run by QEMU  passed    232 tests           10 min 08 s
+the engine of x86-64 without SHA instructions, run by QEMU                   passed    232 tests            4 min 56 s
 a signature of every kind and size, judged by the BIP's reference            passed    1,571 signatures           31 s
 drawn cases, valid and damaged, against the BIP's reference                  passed    300 cases                   5 s
 Rust against C, answer for answer                                            passed    744 answers                13 s

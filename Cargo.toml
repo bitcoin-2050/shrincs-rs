@@ -1,6 +1,6 @@
 [package]
 name = "bitcoin2050-shrincs"
-version = "1.0.0"
+version = "1.0.1"
 description = "SHRINCS, the post-quantum signatures of BIP 363: keys, stateful and stateless signatures, verification."
 authors = ["Mounir R'Quiba"]
 edition = "2024"

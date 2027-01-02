@@ -23,10 +23,17 @@
 //!
 //! A vector is named by its 32-bit words from the highest to the lowest, as Intel's manual does:
 //! `abef` holds `a` in its highest word and `f` in its lowest.
+//!
+//! The loops that write go by index: the tools of the machine-checked proofs read no iterator that changes what it goes
+//! through.
 
 #![expect(
     unsafe_code,
     reason = "two calls into the instructions, once the processor has said that it has them"
+)]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "every loop stops at the length of what it reads and writes"
 )]
 
 use std::arch::is_x86_feature_detected;
@@ -37,11 +44,9 @@ use std::arch::x86_64::{
 
 use crate::engine::{Block, HashValue, MAX_LANES, Sha256EngineName};
 use crate::params::SHA256_BLOCK_SIZE_BYTES;
-use crate::sha256_portable::{ROUND_CONSTANTS, Sha256State};
+use crate::sha256_portable::{ROUND_CONSTANTS, Sha256State, WORD_SIZE_BYTES, block_words};
 use crate::whole_work::{Blocks, Work};
 
-/// Bytes of one 32-bit word.
-const WORD_SIZE_BYTES: usize = 4;
 /// Words of one vector: one group of instructions runs four rounds.
 const WORDS_PER_VECTOR: usize = 4;
 /// Bytes of one vector.
@@ -130,22 +135,51 @@ fn compress_lanes_with_instructions<const LANES: usize>(
     states: &mut [Sha256State; LANES],
     block_groups: &[[Block; LANES]],
 ) {
-    let mut lanes = [LaneVectors::empty(); LANES];
-    for (lane, state) in lanes.iter_mut().zip(states.iter()) {
-        (lane.abef, lane.cdgh) = load_state(state);
-    }
+    let mut lanes = load_states(states);
     for block_group in block_groups {
-        for (lane, block) in lanes.iter_mut().zip(block_group) {
-            lane.schedule = load_block(block);
-        }
+        load_blocks(&mut lanes, block_group);
         compress_two_by_two(&mut lanes);
     }
-    for (state, lane) in states.iter_mut().zip(&lanes) {
-        *state = store_state(lane);
+    store_states(&lanes, states);
+}
+
+/// One lane for each state, its schedule still empty.
+#[target_feature(enable = "sha,sse4.1")]
+fn load_states<const LANES: usize>(states: &[Sha256State; LANES]) -> [LaneVectors; LANES] {
+    let mut lanes = [LaneVectors::empty(); LANES];
+    let mut index = 0;
+    while index < LANES {
+        (lanes[index].abef, lanes[index].cdgh) = load_state(&states[index]);
+        index += 1;
+    }
+    lanes
+}
+
+/// The state of each lane.
+#[target_feature(enable = "sha,sse4.1")]
+fn store_states<const LANES: usize>(
+    lanes: &[LaneVectors; LANES],
+    states: &mut [Sha256State; LANES],
+) {
+    let mut index = 0;
+    while index < LANES {
+        states[index] = store_state(&lanes[index]);
+        index += 1;
     }
 }
 
-/// For each block, the first 16 bytes of the state that compressing it into `start_state` gives.
+/// The next block of each lane into its schedule.
+#[target_feature(enable = "sha,sse4.1")]
+fn load_blocks<const LANES: usize>(lanes: &mut [LaneVectors; LANES], blocks: &[Block; LANES]) {
+    let mut index = 0;
+    while index < LANES {
+        lanes[index].schedule = load_block(&blocks[index]);
+        index += 1;
+    }
+}
+
+/// For each block, the first 16 bytes of the state that compressing it into `start_state` gives: two blocks at once, an
+/// odd last one alone. There is one output for each block.
 #[target_feature(enable = "sha,sse4.1")]
 fn hash_blocks_with_instructions(
     start_state: &Sha256State,
@@ -154,36 +188,49 @@ fn hash_blocks_with_instructions(
 ) {
     let (block_pairs, last_block) = blocks.as_chunks::<INTERLEAVED_LANES>();
     let (output_pairs, last_output) = outputs.as_chunks_mut::<INTERLEAVED_LANES>();
-    for (block_pair, output_pair) in block_pairs.iter().zip(output_pairs) {
-        hash_lanes(start_state, block_pair, output_pair);
+    let mut pair = 0;
+    while pair < block_pairs.len() {
+        hash_lanes(start_state, &block_pairs[pair], &mut output_pairs[pair]);
+        pair += 1;
     }
-    for (block, output) in last_block.iter().zip(last_output) {
+    if !last_block.is_empty() {
         hash_lanes(
             start_state,
-            std::array::from_ref(block),
-            std::array::from_mut(output),
+            std::array::from_ref(&last_block[0]),
+            std::array::from_mut(&mut last_output[0]),
         );
     }
 }
 
+/// For each lane, the first 16 bytes of the state that compressing its block into `start_state` gives.
 #[target_feature(enable = "sha,sse4.1")]
 fn hash_lanes<const LANES: usize>(
     start_state: &Sha256State,
     blocks: &[Block; LANES],
     outputs: &mut [HashValue; LANES],
 ) {
-    let (start_abef, start_cdgh) = load_state(start_state);
-    let mut lanes = [LaneVectors::empty(); LANES];
-    for (lane, block) in lanes.iter_mut().zip(blocks) {
-        *lane = LaneVectors {
-            abef: start_abef,
-            cdgh: start_cdgh,
-            schedule: load_block(block),
-        };
-    }
-    compress_two_by_two(&mut lanes);
-    for (output, lane) in outputs.iter_mut().zip(&lanes) {
-        *output = truncated_digest(lane);
+    let (abef, cdgh) = load_state(start_state);
+    let start_lane = LaneVectors {
+        abef,
+        cdgh,
+        ..LaneVectors::empty()
+    };
+    let mut lanes = [start_lane; LANES];
+    load_blocks(&mut lanes, blocks);
+    compress_loaded_blocks(&mut lanes);
+    store_digests(&lanes, outputs);
+}
+
+/// The start of the digest of each lane.
+#[target_feature(enable = "sha,sse4.1")]
+fn store_digests<const LANES: usize>(
+    lanes: &[LaneVectors; LANES],
+    outputs: &mut [HashValue; LANES],
+) {
+    let mut index = 0;
+    while index < LANES {
+        outputs[index] = truncated_digest(&lanes[index]);
+        index += 1;
     }
 }
 
@@ -191,10 +238,13 @@ fn hash_lanes<const LANES: usize>(
 #[target_feature(enable = "sha,sse4.1")]
 fn compress_two_by_two(lanes: &mut [LaneVectors]) {
     let (lane_pairs, last_lane) = lanes.as_chunks_mut::<INTERLEAVED_LANES>();
-    for lane_pair in lane_pairs {
-        compress_loaded_blocks(lane_pair);
+    let mut pair = 0;
+    while pair < lane_pairs.len() {
+        compress_loaded_blocks(&mut lane_pairs[pair]);
+        pair += 1;
     }
-    for lane in last_lane {
+    if !last_lane.is_empty() {
+        let lane = &mut last_lane[0];
         compress_loaded_blocks(std::array::from_mut(lane));
     }
 }
@@ -203,23 +253,55 @@ fn compress_two_by_two(lanes: &mut [LaneVectors]) {
 #[target_feature(enable = "sha,sse4.1")]
 fn compress_loaded_blocks<const LANES: usize>(lanes: &mut [LaneVectors; LANES]) {
     let lanes_before_block = *lanes;
-    let (constant_groups, _) = ROUND_CONSTANTS.as_chunks::<WORDS_PER_VECTOR>();
-    let (extending_groups, final_groups) = constant_groups.split_at(SCHEDULE_EXTENSION_GROUPS);
-    for group_constants in extending_groups {
-        let constants = load_words(*group_constants);
-        for lane in lanes.iter_mut() {
-            four_rounds_extending_schedule(lane, constants);
-        }
+    let constant_groups = groups_of_four(&ROUND_CONSTANTS);
+    let mut group = 0;
+    while group < SCHEDULE_EXTENSION_GROUPS {
+        four_rounds_of_each_extending_schedules(lanes, load_words(constant_groups[group]));
+        group += 1;
     }
-    for group_constants in final_groups {
-        let constants = load_words(*group_constants);
-        for lane in lanes.iter_mut() {
-            four_rounds(lane, constants);
-        }
+    while group < constant_groups.len() {
+        four_rounds_of_each(lanes, load_words(constant_groups[group]));
+        group += 1;
     }
-    for (lane, lane_before) in lanes.iter_mut().zip(lanes_before_block) {
+    add_lanes_before_block(lanes, &lanes_before_block);
+}
+
+/// [`four_rounds_extending_schedule`] on every lane.
+#[target_feature(enable = "sha,sse4.1")]
+fn four_rounds_of_each_extending_schedules<const LANES: usize>(
+    lanes: &mut [LaneVectors; LANES],
+    constants: __m128i,
+) {
+    let mut index = 0;
+    while index < LANES {
+        four_rounds_extending_schedule(&mut lanes[index], constants);
+        index += 1;
+    }
+}
+
+/// [`four_rounds`] on every lane.
+#[target_feature(enable = "sha,sse4.1")]
+fn four_rounds_of_each<const LANES: usize>(lanes: &mut [LaneVectors; LANES], constants: __m128i) {
+    let mut index = 0;
+    while index < LANES {
+        four_rounds(&mut lanes[index], constants);
+        index += 1;
+    }
+}
+
+/// Section 6.2.2, step 4, on every lane: the state from before the block is added.
+#[target_feature(enable = "sse2")]
+fn add_lanes_before_block<const LANES: usize>(
+    lanes: &mut [LaneVectors; LANES],
+    lanes_before_block: &[LaneVectors; LANES],
+) {
+    let mut index = 0;
+    while index < LANES {
+        let lane = &mut lanes[index];
+        let lane_before = &lanes_before_block[index];
         lane.abef = _mm_add_epi32(lane.abef, lane_before.abef);
         lane.cdgh = _mm_add_epi32(lane.cdgh, lane_before.cdgh);
+        index += 1;
     }
 }
 
@@ -265,24 +347,33 @@ fn four_rounds(lane: &mut LaneVectors, constants: __m128i) {
 /// The 16 message words of a block, read big-endian, as four vectors.
 #[target_feature(enable = "sse2")]
 fn load_block(block: &Block) -> [__m128i; VECTORS_PER_BLOCK] {
-    let (quarters, _) = block.as_chunks::<VECTOR_SIZE_BYTES>();
+    let words = block_words(block);
+    let word_groups = groups_of_four(&words);
     let mut vectors = [_mm_setzero_si128(); VECTORS_PER_BLOCK];
-    for (vector, quarter) in vectors.iter_mut().zip(quarters) {
-        let (word_bytes, _) = quarter.as_chunks::<WORD_SIZE_BYTES>();
-        let mut words = [0; WORDS_PER_VECTOR];
-        for (word, bytes) in words.iter_mut().zip(word_bytes) {
-            *word = u32::from_be_bytes(*bytes);
-        }
-        *vector = load_words(words);
+    let mut index = 0;
+    while index < VECTORS_PER_BLOCK {
+        vectors[index] = load_words(word_groups[index]);
+        index += 1;
     }
     vectors
+}
+
+/// Words by fours, as many as a vector holds. Their number is a multiple of four.
+fn groups_of_four(words: &[u32]) -> &[[u32; WORDS_PER_VECTOR]] {
+    let (groups, _) = words.as_chunks::<WORDS_PER_VECTOR>();
+    groups
 }
 
 /// Four words into one vector, the first in the lowest place.
 #[target_feature(enable = "sse2")]
 fn load_words(words: [u32; WORDS_PER_VECTOR]) -> __m128i {
-    let [lowest, second, third, highest] = words.map(u32::cast_signed);
-    _mm_set_epi32(highest, third, second, lowest)
+    let [lowest, second, third, highest] = words;
+    _mm_set_epi32(
+        highest.cast_signed(),
+        third.cast_signed(),
+        second.cast_signed(),
+        lowest.cast_signed(),
+    )
 }
 
 /// The four words of a vector, the one in the lowest place first.

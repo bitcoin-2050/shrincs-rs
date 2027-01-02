@@ -8,6 +8,13 @@
 //!
 //! The one-block compression of `sha256_portable.rs` stays the reference; the tests of
 //! `engine.rs` compare the two.
+//!
+//! The loops go by index: the tools of the machine-checked proofs do not read iterators.
+
+#![expect(
+    clippy::indexing_slicing,
+    reason = "every loop stops at the length of what it reads and writes"
+)]
 
 use crate::engine::Block;
 use crate::sha256_portable::{Sha256State, compress_block, compress_two_blocks};
@@ -18,14 +25,27 @@ pub(crate) fn compress_lanes<const LANES: usize>(
     states: &mut [Sha256State; LANES],
     block_groups: &[[Block; LANES]],
 ) {
-    for block_group in block_groups {
-        let (state_pairs, state_remainder) = states.as_chunks_mut::<2>();
-        let (block_pairs, block_remainder) = block_group.as_chunks::<2>();
-        for (state_pair, block_pair) in state_pairs.iter_mut().zip(block_pairs) {
-            compress_two_blocks(state_pair, block_pair);
-        }
-        for (state, block) in state_remainder.iter_mut().zip(block_remainder) {
-            compress_block(state, block);
-        }
+    let mut group = 0;
+    while group < block_groups.len() {
+        compress_one_block_group(states, &block_groups[group]);
+        group += 1;
+    }
+}
+
+/// One block of each lane.
+#[inline]
+fn compress_one_block_group<const LANES: usize>(
+    states: &mut [Sha256State; LANES],
+    blocks: &[Block; LANES],
+) {
+    let (state_pairs, state_remainder) = states.as_chunks_mut::<2>();
+    let (block_pairs, block_remainder) = blocks.as_chunks::<2>();
+    let mut pair = 0;
+    while pair < state_pairs.len() {
+        compress_two_blocks(&mut state_pairs[pair], &block_pairs[pair]);
+        pair += 1;
+    }
+    if !state_remainder.is_empty() {
+        compress_block(&mut state_remainder[0], &block_remainder[0]);
     }
 }

@@ -330,7 +330,7 @@ ARM_FAULTS = {
     "ARM: one group of schedule words too few": [Change(
         ARM_LANES, "const SCHEDULE_EXTENSION_GROUPS: usize = 12;", "const SCHEDULE_EXTENSION_GROUPS: usize = 11;")],
     "ARM: state from before the block not added": [Change(
-        ARM_LANES, "        lane.efgh = vaddq_u32(lane.efgh, lane_before.efgh);\n", "")],
+        ARM_LANES, "        lanes[lane].efgh = vaddq_u32(lanes[lane].efgh, lanes_before_block[lane].efgh);\n", "")],
     "ARM: word 5 without the index": [Change(
         ARM_HASHES, "            with_high_halves(index_words, value[0]),", "            with_high_halves(zero(), value[0]),")],
     "ARM: rounds 4 to 7 with the constant of another round": [Change(
@@ -349,16 +349,16 @@ ARM_FAULTS = {
     "ARM: chains left over by the groups that do not walk": [Change(
         ARM_WORK, "if !walking_count.is_multiple_of(LANES) {", "if false {")],
     "ARM: hash index of the chains left over that does not move": [Change(
-        ARM_WORK, "word + (step << HIGH_HALF)", "word")],
+        ARM_WORK, "self.first_index_words[group][lane] + (step << HIGH_HALF)", "self.first_index_words[group][lane]")],
     "ARM: hash index of a group that does not move": [Change(
-        ARM_WORK, "index_words[number] = sum(index_words[number], repeated(1 << HIGH_HALF));", "")],
+        ARM_WORK, "sum(index_words[walking_group], repeated(1 << HIGH_HALF))", "index_words[walking_group]")],
     "ARM: counter that is not the smallest": [Change(
-        ARM_WORK, "for (hash, counter) in hashes.into_iter().zip(counters) {",
-        "for (hash, counter) in hashes.into_iter().zip(counters).rev() {")],
+        ARM_WORK, "if sum_of_digits(hashes[lane]) == digit_sum {\n            return Some(lane);",
+        "if sum_of_digits(hashes[LANES - 1 - lane]) == digit_sum {\n            return Some(LANES - 1 - lane);")],
     "ARM: node taken for its sibling": [Change(
         ARM_VECTORS, "0_u32.wrapping_sub(node_index & 1)", "0_u32.wrapping_sub(!node_index & 1)")],
     "ARM: last two FORS trees that do not climb": [Change(
-        ARM_WORK, "            self.climb_last_two(&head, height, &mut nodes);\n", "")],
+        ARM_WORK, "            trees.climb_last_two(&head, height, &mut nodes);\n", "")],
     "ARM: compressions of a work not counted": [Change(
         ARM_WORK, "        steps + blocks_of_values(chain_count)\n", "        steps\n")],
     "ARM: engine never chosen": [Change(
@@ -400,7 +400,7 @@ AVX2_FAULTS = {
     "AVX2: what the address gives to the schedule, one word off": [Change(
         AVX2_HASHES, "sum(head[2], small_sigma_0(head[3]))", "sum(head[2], small_sigma_0(head[2]))")],
     "AVX2: state from before the block not added": [Change(
-        AVX2_HASHES, "        *word = sum(*word, word_before);\n", "        let _ = (&word, word_before);\n")],
+        AVX2_HASHES, "        state[word] = sum(state[word], before[word]);\n", "        let _ = before[word];\n")],
     "AVX2: padding forgotten": [Change(
         AVX2_HASHES, "straddling(before, repeated(PADDING_START))", "straddling(before, zero())")],
     "AVX2: length without the block of the seed": [Change(
@@ -413,9 +413,10 @@ AVX2_FAULTS = {
     "AVX2: hash index that does not move": [Change(
         AVX2_WORK, "            index_words = sum(index_words, repeated(1 << HIGH_HALF));\n", "")],
     "AVX2: chains of the second key under the address of the first": [Change(
-        AVX2_WORK, "&self.keys[place / chain_count]", "&self.keys[place / chain_count / MAX_LANES]")],
+        AVX2_WORK, "&keys[places[lane] / chain_count]", "&keys[places[lane] / chain_count / MAX_LANES]")],
     "AVX2: value given to another chain than its own": [Change(
-        AVX2_WORK, "                self.values[chain] = value;", "                self.values[chain_count - 1 - chain] = value;")],
+        AVX2_WORK, "write_chains(self.values, chains, store_values(reached));",
+        "write_chains(self.values, chains.map(|chain| chain_count - 1 - chain), store_values(reached));")],
     "AVX2: head of a group of nodes that never changes": [Change(
         AVX2_WORK, "if high_halves != self.high_halves {", "if false && high_halves != self.high_halves {")],
     "AVX2: only the first index of a group looked at": [Change(
@@ -423,7 +424,7 @@ AVX2_FAULTS = {
     "AVX2: compressions of a work not counted": [Change(
         AVX2_WORK, "        sum_of_steps(step_counts) + blocks_of_values(chain_count)", "        sum_of_steps(step_counts)")],
     "AVX2: last two FORS trees that climb as the first ones": [Change(
-        AVX2_WORK, "(first + lane).min(SPHX_FORS_COUNT - 1)", "(first + lane) % LANES")],
+        AVX2_WORK, "eight_places(first, SPHX_FORS_COUNT)", "eight_places(first % LANES, LANES)")],
     "AVX2: engine never chosen": [Change(
         AVX2_LANES, """is_x86_feature_detected!("avx2").then_some""", """(is_x86_feature_detected!("avx2") && false).then_some""")],
 }
